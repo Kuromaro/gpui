@@ -1498,8 +1498,23 @@ float mitchell_weight(float x) {
     return 0.0;
 }
 
-float4 sample_surface_rgba_mitchell(float2 uv, float2 tex_size) {
+float4 sample_surface_rgba_mitchell(float2 uv, float2 tex_size, float4 uv_rect) {
     float2 texel = 1.0 / max(tex_size, float2(1.0, 1.0));
+    float2 rect_min = min(uv_rect.xy, uv_rect.zw);
+    float2 rect_max = max(uv_rect.xy, uv_rect.zw);
+    float2 clamp_min = clamp(rect_min + texel * 0.5, float2(0.0, 0.0), float2(1.0, 1.0));
+    float2 clamp_max = clamp(rect_max - texel * 0.5, float2(0.0, 0.0), float2(1.0, 1.0));
+    if (clamp_min.x > clamp_max.x) {
+        float mid_x = (rect_min.x + rect_max.x) * 0.5;
+        clamp_min.x = mid_x;
+        clamp_max.x = mid_x;
+    }
+    if (clamp_min.y > clamp_max.y) {
+        float mid_y = (rect_min.y + rect_max.y) * 0.5;
+        clamp_min.y = mid_y;
+        clamp_max.y = mid_y;
+    }
+
     float2 pixel = uv * tex_size - 0.5;
     float2 base = floor(pixel);
     float2 frac_p = pixel - base;
@@ -1513,7 +1528,7 @@ float4 sample_surface_rgba_mitchell(float2 uv, float2 tex_size) {
         for (int i = -1; i <= 2; i++) {
             float wx = mitchell_weight(float(i) - frac_p.x);
             float w = wx * wy;
-            float2 suv = clamp((base + float2(float(i), float(j)) + 0.5) * texel, float2(0.0, 0.0), float2(1.0, 1.0));
+            float2 suv = clamp((base + float2(float(i), float(j)) + 0.5) * texel, clamp_min, clamp_max);
             sum += t_surface_primary.SampleLevel(s_sprite, suv, 0.0) * w;
             w_sum += w;
         }
@@ -1559,12 +1574,15 @@ float3 yuv_to_rgb_bt709(float y, float u, float v, bool limited) {
     return saturate(float3(r, g, b));
 }
 
-float3 yuv_to_rgb_bt2020_pq(float y, float u, float v) {
+float3 yuv_to_rgb_bt2020_pq(float y, float u, float v, bool limited) {
     // P010 10-bit code values mapped into high 10 bits of 16-bit UNORM
     float scale10 = 65535.0 / 65472.0;
-    float yy = max((y * scale10 - 64.0 / 1023.0) * (1023.0 / 876.0), 0.0);
-    float uu = (u * scale10 - 512.0 / 1023.0) * (1023.0 / 896.0);
-    float vv = (v * scale10 - 512.0 / 1023.0) * (1023.0 / 896.0);
+    float y10 = y * scale10;
+    float u10 = u * scale10;
+    float v10 = v * scale10;
+    float yy = limited ? max((y10 - 64.0 / 1023.0) * (1023.0 / 876.0), 0.0) : max(y10, 0.0);
+    float uu = limited ? (u10 - 512.0 / 1023.0) * (1023.0 / 896.0) : (u10 - 512.0 / 1023.0);
+    float vv = limited ? (v10 - 512.0 / 1023.0) * (1023.0 / 896.0) : (v10 - 512.0 / 1023.0);
     float r = yy + 1.4746 * vv;
     float g = yy - 0.164553 * uu - 0.571353 * vv;
     float b = yy + 1.8814 * uu;
@@ -1586,7 +1604,7 @@ float4 sample_surface_color(SurfaceInstance inst, float2 uv) {
         float2 ddy_uv = ddy(uv) * inst.tex_size;
         float footprint = max(length(ddx_uv), length(ddy_uv));
         if (inst.filter_mode == 1u && footprint > 1.05) {
-            return sample_surface_rgba_mitchell(uv, inst.tex_size);
+            return sample_surface_rgba_mitchell(uv, inst.tex_size, inst.uv_rect);
         }
         return t_surface_primary.Sample(s_sprite, uv);
     }
@@ -1594,8 +1612,9 @@ float4 sample_surface_color(SurfaceInstance inst, float2 uv) {
     float y = t_surface_primary.Sample(s_sprite, uv).r;
     float2 uv_plane = t_surface_secondary.Sample(s_sprite, uv).rg;
     float3 rgb;
-    if (inst.color_space == 3u) {
-        rgb = yuv_to_rgb_bt2020_pq(y, uv_plane.x, uv_plane.y);
+    if (inst.color_space == 3u || inst.color_space == 4u) {
+        bool limited = (inst.color_space == 3u);
+        rgb = yuv_to_rgb_bt2020_pq(y, uv_plane.x, uv_plane.y, limited);
     } else {
         bool limited = (inst.color_space != 2u);
         rgb = yuv_to_rgb_bt709(y, uv_plane.x, uv_plane.y, limited);

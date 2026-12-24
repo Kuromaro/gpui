@@ -61,8 +61,10 @@ pub enum WindowsSurfaceColorSpace {
     Bt709Limited = 1,
     /// Rec.709 full range (0..255)
     Bt709Full = 2,
-    /// Rec.2020 PQ (ST.2084) HDR tone-mapped to SDR sRGB
+    /// Rec.2020 PQ (ST.2084) HDR limited range tone-mapped to SDR sRGB
     Bt2020PqHdr = 3,
+    /// Rec.2020 PQ (ST.2084) HDR full range tone-mapped to SDR sRGB
+    Bt2020PqHdrFull = 4,
 }
 
 /// Filtering mode used by the D3D11 surface pixel shader.
@@ -127,13 +129,12 @@ struct WindowsSurfaceInner {
     width: u32,
     height: u32,
     keyed_mutex: bool,
-    owns_handle: bool,
     alive: Arc<()>,
 }
 
 impl Drop for WindowsSurfaceInner {
     fn drop(&mut self) {
-        if self.owns_handle && self.shared_handle != 0 {
+        if self.shared_handle != 0 {
             // SAFETY: Ownership of the NT HANDLE was transferred to `WindowsSurfaceHandle`
             // and is closed exactly once when the last clone drops.
             unsafe {
@@ -196,10 +197,21 @@ impl WindowsSurfaceHandle {
                 width,
                 height,
                 keyed_mutex,
-                owns_handle: true,
                 alive: Arc::new(()),
             }),
         }
+    }
+
+    /// Returns `true` if this handle is the sole remaining clone (safe to reuse a ring slot).
+    #[inline]
+    pub fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
+    /// Returns `true` if this surface matches the currently active D3D11 device generation.
+    #[inline]
+    pub fn is_valid_for_current_device(&self) -> bool {
+        self.inner.device_generation == active_device_generation()
     }
 
     /// Unique identifier for renderer-side SRV caching.

@@ -1031,16 +1031,33 @@ impl D3D11Renderer {
                     }
                 }
             }
-            let Some(cached) = self.surface_cache.get(&surface_id) else {
-                continue;
+            let (srv_primary, srv_secondary, keyed_mutex) = {
+                let Some(cached) = self.surface_cache.get(&surface_id) else {
+                    continue;
+                };
+                (
+                    cached.srv_primary.clone(),
+                    cached.srv_secondary.clone(),
+                    cached.keyed_mutex.clone(),
+                )
             };
 
-            let _mutex_guard = if let Some(mutex) = &cached.keyed_mutex {
-                if !try_acquire_keyed_mutex(mutex, 0, 16) {
-                    // Timeout or abandoned mutex; skip drawing this frame rather than deadlock.
-                    continue;
+            let _mutex_guard = if let Some(ref mutex) = keyed_mutex {
+                match try_acquire_keyed_mutex(mutex, 0, 16) {
+                    AcquireSyncOutcome::Acquired => Some(KeyedMutexGuard(mutex)),
+                    AcquireSyncOutcome::Abandoned => {
+                        // Ownership is granted on WAIT_ABANDONED; release cleanly and drop the cached handle.
+                        unsafe {
+                            let _ = mutex.ReleaseSync(0);
+                        }
+                        self.surface_cache.remove(&surface_id);
+                        continue;
+                    }
+                    AcquireSyncOutcome::Timeout | AcquireSyncOutcome::Error => {
+                        // Timeout or error; skip drawing this frame rather than deadlock.
+                        continue;
+                    }
                 }
-                Some(KeyedMutexGuard(mutex))
             } else {
                 None
             };
@@ -1059,10 +1076,7 @@ impl D3D11Renderer {
                 &self.pipelines.surface_pipeline.blend_state,
                 &self.pipelines.surface_pipeline.depth_stencil_state,
             );
-            let srvs = [
-                Some(cached.srv_primary.clone()),
-                cached.srv_secondary.clone(),
-            ];
+            let srvs = [Some(srv_primary), srv_secondary];
             unsafe {
                 device_context.PSSetSamplers(0, Some(slice::from_ref(&sampler)));
                 // Use slots t4/t5 so t2/t3 (path_curves/path_paints) stay intact.
@@ -1932,11 +1946,24 @@ fn set_pipeline_state(
     }
 }
 
-fn try_acquire_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64, timeout_ms: u32) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcquireSyncOutcome {
+    Acquired,
+    Timeout,
+    Abandoned,
+    Error,
+}
+
+fn try_acquire_keyed_mutex(mutex: &IDXGIKeyedMutex, key: u64, timeout_ms: u32) -> AcquireSyncOutcome {
     // Call vtable directly because `WAIT_TIMEOUT` (0x102) / `WAIT_ABANDONED` (0x80)
     // are positive `HRESULT` values that `.ok()` would otherwise treat as `Ok(())`.
     let hr = unsafe { (Interface::vtable(mutex).AcquireSync)(Interface::as_raw(mutex), key, timeout_ms) };
-    hr.0 == 0
+    match hr.0 {
+        0 => AcquireSyncOutcome::Acquired,
+        0x0000_0102 => AcquireSyncOutcome::Timeout,
+        0x0000_0080 => AcquireSyncOutcome::Abandoned,
+        _ => AcquireSyncOutcome::Error,
+    }
 }
 
 fn open_shared_surface(
@@ -2210,7 +2237,10 @@ mod surface_tests {
             )
         };
         let pixels = rgba.repeat((width * height) as usize);
-        assert!(try_acquire_keyed_mutex(&mutex, 0, 1000));
+        assert_eq!(
+            try_acquire_keyed_mutex(&mutex, 0, 1000),
+            AcquireSyncOutcome::Acquired
+        );
         unsafe {
             ctx.UpdateSubresource(
                 &tex,
@@ -2223,6 +2253,158 @@ mod surface_tests {
             let _ = mutex.ReleaseSync(0);
         }
         handle
+    }
+
+    fn create_shared_rgba_quadrant_texture(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        generation: u64,
+    ) -> WindowsSurfaceHandle {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+                | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+                .0 as u32,
+        };
+        let mut tex_opt = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.unwrap();
+        let tex: ID3D11Texture2D = tex_opt.unwrap();
+        let mutex: IDXGIKeyedMutex = tex.cast().unwrap();
+        let res: IDXGIResource1 = tex.cast().unwrap();
+        let raw_handle = unsafe {
+            res.CreateSharedHandle(
+                None,
+                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                None,
+            )
+        }
+        .unwrap();
+        let handle = unsafe {
+            WindowsSurfaceHandle::from_shared_handle(
+                raw_handle.0 as isize,
+                width,
+                height,
+                generation,
+                true,
+            )
+        };
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let color = match (x >= width / 2, y >= height / 2) {
+                    (false, false) => [255u8, 0, 0, 255],   // TL: red
+                    (true, false) => [0u8, 255, 0, 255],    // TR: green
+                    (false, true) => [0u8, 0, 255, 255],    // BL: blue
+                    (true, true) => [255u8, 255, 0, 255],   // BR: yellow
+                };
+                pixels.extend_from_slice(&color);
+            }
+        }
+        assert_eq!(
+            try_acquire_keyed_mutex(&mutex, 0, 1000),
+            AcquireSyncOutcome::Acquired
+        );
+        unsafe {
+            ctx.UpdateSubresource(
+                &tex,
+                0,
+                None,
+                pixels.as_ptr() as *const _,
+                width * 4,
+                0,
+            );
+            let _ = mutex.ReleaseSync(0);
+        }
+        handle
+    }
+
+    fn create_shared_p010_texture(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        y_10bit: u16,
+        u_10bit: u16,
+        v_10bit: u16,
+        generation: u64,
+    ) -> Option<WindowsSurfaceHandle> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_P010,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+                | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+                .0 as u32,
+        };
+        let mut tex_opt = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.ok()?;
+        let tex: ID3D11Texture2D = tex_opt?;
+        let mutex: IDXGIKeyedMutex = tex.cast().ok()?;
+        let res: IDXGIResource1 = tex.cast().ok()?;
+        let raw_handle = unsafe {
+            res.CreateSharedHandle(
+                None,
+                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                None,
+            )
+        }
+        .ok()?;
+        let handle = unsafe {
+            WindowsSurfaceHandle::from_shared_handle(
+                raw_handle.0 as isize,
+                width,
+                height,
+                generation,
+                true,
+            )
+        };
+        let y_u16 = (y_10bit & 0x3FF) << 6;
+        let u_u16 = (u_10bit & 0x3FF) << 6;
+        let v_u16 = (v_10bit & 0x3FF) << 6;
+        let mut p010 = vec![y_u16; (width * height) as usize];
+        let uv_count = ((width / 2) * (height / 2)) as usize;
+        for _ in 0..uv_count {
+            p010.push(u_u16);
+            p010.push(v_u16);
+        }
+        assert_eq!(
+            try_acquire_keyed_mutex(&mutex, 0, 1000),
+            AcquireSyncOutcome::Acquired
+        );
+        unsafe {
+            ctx.UpdateSubresource(
+                &tex,
+                0,
+                None,
+                p010.as_ptr() as *const _,
+                width * 2,
+                0,
+            );
+            let _ = mutex.ReleaseSync(0);
+        }
+        Some(handle)
     }
 
     fn create_shared_nv12_texture(
@@ -2280,7 +2462,10 @@ mod surface_tests {
             nv12.push(u_val);
             nv12.push(v_val);
         }
-        assert!(try_acquire_keyed_mutex(&mutex, 0, 1000));
+        assert_eq!(
+            try_acquire_keyed_mutex(&mutex, 0, 1000),
+            AcquireSyncOutcome::Acquired
+        );
         unsafe {
             ctx.UpdateSubresource(
                 &tex,
@@ -2398,11 +2583,100 @@ mod surface_tests {
         assert!(inside_px[0] > 200 && inside_px[1] < 40 && inside_px[2] < 40, "inside={inside_px:?}");
         assert!(outside_px[0] > 240 && outside_px[1] > 240 && outside_px[2] > 240, "outside={outside_px:?}");
 
-        // 3. ハンドルを drop した後、次フレーム描画で surface_cache が自動解放されること
-        drop(rgba_handle);
-        drop(nv12_handle);
+        // 3. uv_rect クロップ + 90度時計回り回転 + corner_radii 検証
+        let quad_handle = create_shared_rgba_quadrant_texture(&prod_dev, &prod_ctx, 32, 32, generation);
+        let mut xform_scene = Scene::default();
+        xform_scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: full_bounds,
+            content_mask: ContentMask { bounds: full_bounds },
+            surface: quad_handle.clone(),
+            params: WindowsSurfaceParams {
+                uv_rect: [0.0, 0.0, 0.5, 0.5], // TL quadrant (red) only
+                transform_flags: 0,
+                format: WindowsSurfaceFormat::Rgba8Unorm,
+                color_space: WindowsSurfaceColorSpace::Srgb,
+                filter: WindowsSurfaceFilter::Mitchell,
+                ..Default::default()
+            },
+            corner_radii: Corners {
+                top_left: ScaledPixels(16.0),
+                top_right: ScaledPixels(16.0),
+                bottom_right: ScaledPixels(16.0),
+                bottom_left: ScaledPixels(16.0),
+            },
+        });
+        xform_scene.finish();
+        let cropped_img = renderer
+            .render_to_image(&xform_scene, WindowBackgroundAppearance::Opaque)
+            .expect("render cropped rounded surface");
+        let corner_px = cropped_img.get_pixel(0, 0).0;
+        let center_px = cropped_img.get_pixel(32, 32).0;
+        assert!(corner_px[0] > 240 && corner_px[1] > 240 && corner_px[2] > 240, "corner={corner_px:?}");
+        assert!(center_px[0] > 240 && center_px[1] < 15 && center_px[2] < 15, "center={center_px:?}");
+
+        let mut rot_scene = Scene::default();
+        rot_scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: full_bounds,
+            content_mask: ContentMask { bounds: full_bounds },
+            surface: quad_handle.clone(),
+            params: WindowsSurfaceParams {
+                transform_flags: gpui::SURFACE_TRANSFORM_ROTATE_90,
+                format: WindowsSurfaceFormat::Rgba8Unorm,
+                color_space: WindowsSurfaceColorSpace::Srgb,
+                filter: WindowsSurfaceFilter::Linear,
+                ..Default::default()
+            },
+            corner_radii: Corners::default(),
+        });
+        rot_scene.finish();
+        let rot_img = renderer
+            .render_to_image(&rot_scene, WindowBackgroundAppearance::Opaque)
+            .expect("render rotated surface");
+        let tr_px = rot_img.get_pixel(48, 16).0; // TL red rotated 90 CW -> TR
+        assert!(tr_px[0] > 240 && tr_px[1] < 15 && tr_px[2] < 15, "tr={tr_px:?}");
+
+        // 4. P010 BT.2020 PQ HDR（環境が P010 SRV 対応の場合）
+        let p010_handle = create_shared_p010_texture(&prod_dev, &prod_ctx, 32, 32, 560, 512, 512, generation);
+        if let Some(ref p010) = p010_handle {
+            let mut p010_scene = Scene::default();
+            p010_scene.insert_primitive(PaintSurface {
+                order: 0,
+                bounds: full_bounds,
+                content_mask: ContentMask { bounds: full_bounds },
+                surface: p010.clone(),
+                params: WindowsSurfaceParams {
+                    format: WindowsSurfaceFormat::P010,
+                    color_space: WindowsSurfaceColorSpace::Bt2020PqHdr,
+                    filter: WindowsSurfaceFilter::Linear,
+                    ..Default::default()
+                },
+                corner_radii: Corners::default(),
+            });
+            p010_scene.finish();
+            let p010_img = renderer
+                .render_to_image(&p010_scene, WindowBackgroundAppearance::Opaque)
+                .expect("render P010 HDR surface");
+            let mid_px = p010_img.get_pixel(32, 32).0;
+            // Neutral gray PQ code ~200 nits should map to visible neutral mid-bright SDR gray
+            assert!(mid_px[0] > 80 && mid_px[0] < 245, "p010 mid={mid_px:?}");
+            assert!((mid_px[0] as i32 - mid_px[1] as i32).abs() < 20, "p010 mid={mid_px:?}");
+            assert!((mid_px[1] as i32 - mid_px[2] as i32).abs() < 20, "p010 mid={mid_px:?}");
+            drop(p010_scene);
+        }
+
+        // 5. ハンドルを drop した後、次フレーム描画で surface_cache が自動解放されること
+        assert!(rgba_handle.is_valid_for_current_device());
         drop(scene);
         drop(nv12_scene);
+        drop(xform_scene);
+        drop(rot_scene);
+        assert!(rgba_handle.is_unique());
+        drop(rgba_handle);
+        drop(nv12_handle);
+        drop(quad_handle);
+        drop(p010_handle);
         let mut empty_scene = Scene::default();
         empty_scene.finish();
         renderer

@@ -155,10 +155,16 @@ impl Element for Surface {
             }
             #[cfg(target_os = "windows")]
             SurfaceSource::Windows { handle, params } => {
-                let size = crate::size(
-                    crate::DevicePixels(handle.width() as i32),
-                    crate::DevicePixels(handle.height() as i32),
-                );
+                let crop_u = (params.uv_rect[2] - params.uv_rect[0]).abs().max(1e-6);
+                let crop_v = (params.uv_rect[3] - params.uv_rect[1]).abs().max(1e-6);
+                let eff_w = ((handle.width() as f32) * crop_u).round().max(1.0) as i32;
+                let eff_h = ((handle.height() as f32) * crop_v).round().max(1.0) as i32;
+                let (w, h) = if (params.transform_flags & 1) != 0 {
+                    (eff_h, eff_w)
+                } else {
+                    (eff_w, eff_h)
+                };
+                let size = crate::size(crate::DevicePixels(w), crate::DevicePixels(h));
                 let new_bounds = self.object_fit.get_bounds(bounds, size);
                 window.paint_windows_surface(
                     new_bounds,
