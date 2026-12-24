@@ -1498,8 +1498,11 @@ float mitchell_weight(float x) {
     return 0.0;
 }
 
-float4 sample_surface_rgba_mitchell(float2 uv, float2 tex_size, float4 uv_rect) {
-    float2 texel = 1.0 / max(tex_size, float2(1.0, 1.0));
+float4 sample_surface_rgba_mitchell_mip(float2 uv, uint mip_level, float4 uv_rect) {
+    uint mw, mh, num_levels;
+    t_surface_primary.GetDimensions(mip_level, mw, mh, num_levels);
+    float2 mip_size = max(float2(float(mw), float(mh)), float2(1.0, 1.0));
+    float2 texel = 1.0 / mip_size;
     float2 rect_min = min(uv_rect.xy, uv_rect.zw);
     float2 rect_max = max(uv_rect.xy, uv_rect.zw);
     float2 clamp_min = clamp(rect_min + texel * 0.5, float2(0.0, 0.0), float2(1.0, 1.0));
@@ -1515,7 +1518,8 @@ float4 sample_surface_rgba_mitchell(float2 uv, float2 tex_size, float4 uv_rect) 
         clamp_max.y = mid_y;
     }
 
-    float2 pixel = uv * tex_size - 0.5;
+    float lod = float(mip_level);
+    float2 pixel = uv * mip_size - 0.5;
     float2 base = floor(pixel);
     float2 frac_p = pixel - base;
 
@@ -1529,11 +1533,11 @@ float4 sample_surface_rgba_mitchell(float2 uv, float2 tex_size, float4 uv_rect) 
             float wx = mitchell_weight(float(i) - frac_p.x);
             float w = wx * wy;
             float2 suv = clamp((base + float2(float(i), float(j)) + 0.5) * texel, clamp_min, clamp_max);
-            sum += t_surface_primary.SampleLevel(s_sprite, suv, 0.0) * w;
+            sum += t_surface_primary.SampleLevel(s_sprite, suv, lod) * w;
             w_sum += w;
         }
     }
-    return (w_sum > 0.0001) ? saturate(sum / w_sum) : t_surface_primary.SampleLevel(s_sprite, uv, 0.0);
+    return (w_sum > 0.0001) ? saturate(sum / w_sum) : t_surface_primary.SampleLevel(s_sprite, uv, lod);
 }
 
 float3 pq_eotf_to_linear_nits(float3 pq) {
@@ -1604,7 +1608,21 @@ float4 sample_surface_color(SurfaceInstance inst, float2 uv) {
         float2 ddy_uv = ddy(uv) * inst.tex_size;
         float footprint = max(length(ddx_uv), length(ddy_uv));
         if (inst.filter_mode == 1u && footprint > 1.05) {
-            return sample_surface_rgba_mitchell(uv, inst.tex_size, inst.uv_rect);
+            uint base_w, base_h, mip_levels;
+            t_surface_primary.GetDimensions(0u, base_w, base_h, mip_levels);
+            if (mip_levels <= 1u) {
+                return sample_surface_rgba_mitchell_mip(uv, 0u, inst.uv_rect);
+            }
+            float lod = clamp(log2(footprint), 0.0, float(mip_levels - 1u));
+            uint mip_lo = (uint)floor(lod);
+            uint mip_hi = min(mip_lo + 1u, mip_levels - 1u);
+            float t = lod - float(mip_lo);
+            float4 c_lo = sample_surface_rgba_mitchell_mip(uv, mip_lo, inst.uv_rect);
+            if (mip_hi == mip_lo || t < 0.001) {
+                return c_lo;
+            }
+            float4 c_hi = sample_surface_rgba_mitchell_mip(uv, mip_hi, inst.uv_rect);
+            return lerp(c_lo, c_hi, t);
         }
         return t_surface_primary.Sample(s_sprite, uv);
     }

@@ -1981,16 +1981,19 @@ fn open_shared_surface(
 
     let (srv_primary, srv_secondary) = if desc.Format == DXGI_FORMAT_NV12 {
         (
-            create_texture_srv(device, &texture, DXGI_FORMAT_R8_UNORM)?,
-            Some(create_texture_srv(device, &texture, DXGI_FORMAT_R8G8_UNORM)?),
+            create_texture_srv(device, &texture, DXGI_FORMAT_R8_UNORM, 1)?,
+            Some(create_texture_srv(device, &texture, DXGI_FORMAT_R8G8_UNORM, 1)?),
         )
     } else if desc.Format == DXGI_FORMAT_P010 {
         (
-            create_texture_srv(device, &texture, DXGI_FORMAT_R16_UNORM)?,
-            Some(create_texture_srv(device, &texture, DXGI_FORMAT_R16G16_UNORM)?),
+            create_texture_srv(device, &texture, DXGI_FORMAT_R16_UNORM, 1)?,
+            Some(create_texture_srv(device, &texture, DXGI_FORMAT_R16G16_UNORM, 1)?),
         )
     } else {
-        (create_texture_srv(device, &texture, desc.Format)?, None)
+        (
+            create_texture_srv(device, &texture, desc.Format, desc.MipLevels.max(1))?,
+            None,
+        )
     };
 
     let keyed_mutex = if handle.keyed_mutex() {
@@ -2013,6 +2016,7 @@ fn create_texture_srv(
     device: &ID3D11Device,
     texture: &ID3D11Texture2D,
     format: DXGI_FORMAT,
+    mip_levels: u32,
 ) -> Result<ID3D11ShaderResourceView> {
     let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -2020,7 +2024,7 @@ fn create_texture_srv(
         Anonymous: windows::Win32::Graphics::Direct3D11::D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D11_TEX2D_SRV {
                 MostDetailedMip: 0,
-                MipLevels: 1,
+                MipLevels: mip_levels,
             },
         },
     };
@@ -2480,8 +2484,11 @@ mod surface_tests {
         handle
     }
 
+    static SURFACE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn renders_shared_rgba8_and_nv12_surfaces_with_overlay_and_auto_evicts() {
+        let _guard = SURFACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let session = D3D11Session::new(true).expect("create D3D11Session");
         let hwnd = create_dummy_hwnd();
         let font_params = FontRenderingParams {
@@ -2683,5 +2690,182 @@ mod surface_tests {
             .render_to_image(&empty_scene, WindowBackgroundAppearance::Opaque)
             .expect("render empty scene");
         assert!(renderer.surface_cache.is_empty());
+    }
+
+    fn create_shared_rgba_checkerboard_with_mips(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        size: u32,
+        generation: u64,
+    ) -> WindowsSurfaceHandle {
+        let mip_levels = size.ilog2() + 1;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size,
+            Height: size,
+            MipLevels: mip_levels,
+            ArraySize: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+                | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
+                .0 as u32,
+        };
+        let mut tex_opt = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex_opt)) }.unwrap();
+        let tex: ID3D11Texture2D = tex_opt.unwrap();
+        let mutex: IDXGIKeyedMutex = tex.cast().unwrap();
+        let res: IDXGIResource1 = tex.cast().unwrap();
+        let raw_handle = unsafe {
+            res.CreateSharedHandle(
+                None,
+                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                None,
+            )
+        }
+        .unwrap();
+        let handle = unsafe {
+            WindowsSurfaceHandle::from_shared_handle(
+                raw_handle.0 as isize,
+                size,
+                size,
+                generation,
+                true,
+            )
+        };
+        assert_eq!(
+            try_acquire_keyed_mutex(&mutex, 0, 1000),
+            AcquireSyncOutcome::Acquired
+        );
+        unsafe {
+            // Mip 0: 1px black/white checkerboard (worst-case aliasing input)
+            let mut mip0 = Vec::with_capacity((size * size * 4) as usize);
+            for y in 0..size {
+                for x in 0..size {
+                    let v = if ((x + y) & 1) == 0 { 255u8 } else { 0u8 };
+                    mip0.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            ctx.UpdateSubresource(&tex, 0, None, mip0.as_ptr() as *const _, size * 4, 0);
+
+            // Mip 1..: linear-space 50% gray (188 in sRGB for 0.5 linear luminance)
+            let mut mw = (size / 2).max(1);
+            let mut mh = (size / 2).max(1);
+                for level in 1..mip_levels {
+                    let pixels = [188u8, 188, 188, 255].repeat((mw * mh) as usize);
+                    ctx.UpdateSubresource(&tex, level, None, pixels.as_ptr() as *const _, mw * 4, 0);
+                    if mw == 1 && mh == 1 {
+                        break;
+                    }
+                    mw = (mw / 2).max(1);
+                    mh = (mh / 2).max(1);
+                }
+            let _ = mutex.ReleaseSync(0);
+        }
+        handle
+    }
+
+    #[test]
+    fn samples_mips_for_downscaled_rgba8_surface() {
+        let _guard = SURFACE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let session = D3D11Session::new(true).expect("create D3D11Session");
+        let hwnd = create_dummy_hwnd();
+        let font_params = FontRenderingParams {
+            gamma_ratios: [0.0; 4],
+            grayscale_enhanced_contrast: 1.0,
+            subpixel_enhanced_contrast: 1.0,
+            is_bgr: false,
+        };
+        let mut renderer = session
+            .create_renderer(hwnd.0, font_params)
+            .expect("create D3D11Renderer");
+        renderer.resize(size(DevicePixels(64), DevicePixels(64)));
+
+        let (low, high, generation) =
+            gpui::windows_surface::active_adapter_luid().expect("adapter LUID registered");
+        let (prod_dev, prod_ctx) = create_producer_device(low, high);
+
+        // 256x256 1px checkerboard drawn into 64x64 (footprint = 4.0 -> mip 2)
+        let mip_handle =
+            create_shared_rgba_checkerboard_with_mips(&prod_dev, &prod_ctx, 256, generation);
+        let full_bounds: Bounds<ScaledPixels> = bounds(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(64.0), ScaledPixels(64.0)),
+        );
+        let mut scene = Scene::default();
+        scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: full_bounds,
+            content_mask: ContentMask { bounds: full_bounds },
+            surface: mip_handle.clone(),
+            params: WindowsSurfaceParams {
+                format: WindowsSurfaceFormat::Rgba8Unorm,
+                color_space: WindowsSurfaceColorSpace::Srgb,
+                filter: WindowsSurfaceFilter::Mitchell,
+                ..Default::default()
+            },
+            corner_radii: Corners::default(),
+        });
+        scene.finish();
+
+        let img = renderer
+            .render_to_image(&scene, WindowBackgroundAppearance::Opaque)
+            .expect("render downscaled mipmapped surface");
+        assert_eq!(
+            renderer.surface_cache.len(),
+            1,
+            "shared mipmapped surface failed to open/cache"
+        );
+        let center = img.get_pixel(32, 32).0;
+        let sample2 = img.get_pixel(17, 43).0;
+        assert!(
+            (center[0] as i32 - 188).abs() <= 4
+                && (center[1] as i32 - 188).abs() <= 4
+                && (center[2] as i32 - 188).abs() <= 4,
+            "expected mip-sampled gray ~188, got center={center:?}"
+        );
+        assert!(
+            (sample2[0] as i32 - 188).abs() <= 4,
+            "expected uniform gray without moire, got sample2={sample2:?}"
+        );
+
+        // Non-integer footprint (256 -> 80, footprint = 3.2 -> blends mip 1 and mip 2)
+        renderer.resize(size(DevicePixels(80), DevicePixels(80)));
+        let non_int_bounds: Bounds<ScaledPixels> = bounds(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(80.0), ScaledPixels(80.0)),
+        );
+        let mut scene2 = Scene::default();
+        scene2.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: non_int_bounds,
+            content_mask: ContentMask { bounds: non_int_bounds },
+            surface: mip_handle.clone(),
+            params: WindowsSurfaceParams {
+                format: WindowsSurfaceFormat::Rgba8Unorm,
+                color_space: WindowsSurfaceColorSpace::Srgb,
+                filter: WindowsSurfaceFilter::Mitchell,
+                ..Default::default()
+            },
+            corner_radii: Corners::default(),
+        });
+        scene2.finish();
+        let img2 = renderer
+            .render_to_image(&scene2, WindowBackgroundAppearance::Opaque)
+            .expect("render non-integer downscaled mipmapped surface");
+        let px2 = img2.get_pixel(40, 40).0;
+        assert!(
+            (px2[0] as i32 - 188).abs() <= 4,
+            "expected blended mip gray ~188, got px2={px2:?}"
+        );
+
+        drop(scene);
+        drop(scene2);
+        drop(mip_handle);
     }
 }
