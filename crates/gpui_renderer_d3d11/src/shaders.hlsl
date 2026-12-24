@@ -1498,7 +1498,23 @@ float mitchell_weight(float x) {
     return 0.0;
 }
 
-float4 sample_surface_rgba_mitchell_mip(float2 uv, uint mip_level, float4 uv_rect) {
+float3 srgb_to_linear_accurate(float3 c) {
+    float3 clamped = saturate(c);
+    float3 lo = clamped / 12.92;
+    float3 hi = pow(max((clamped + 0.055) / 1.055, 1e-6), 2.4);
+    return lerp(lo, hi, step(0.04045, clamped));
+}
+
+float3 linear_to_srgb_accurate(float3 c) {
+    float3 clamped = saturate(c);
+    float3 lo = clamped * 12.92;
+    float3 hi = 1.055 * pow(max(clamped, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, clamped));
+}
+
+// Note: When `uv_rect` crops a sub-region of a mipmapped texture, higher mip levels
+// may bleed texels from outside `uv_rect`. Callers using mipmaps should use full `[0,0,1,1]`.
+float4 sample_surface_rgba_mitchell_mip_linear(float2 uv, uint mip_level, float4 uv_rect) {
     uint mw, mh, num_levels;
     t_surface_primary.GetDimensions(mip_level, mw, mh, num_levels);
     float2 mip_size = max(float2(float(mw), float(mh)), float2(1.0, 1.0));
@@ -1533,11 +1549,16 @@ float4 sample_surface_rgba_mitchell_mip(float2 uv, uint mip_level, float4 uv_rec
             float wx = mitchell_weight(float(i) - frac_p.x);
             float w = wx * wy;
             float2 suv = clamp((base + float2(float(i), float(j)) + 0.5) * texel, clamp_min, clamp_max);
-            sum += t_surface_primary.SampleLevel(s_sprite, suv, lod) * w;
+            float4 texel_srgb = t_surface_primary.SampleLevel(s_sprite, suv, lod);
+            sum += float4(srgb_to_linear_accurate(texel_srgb.rgb), texel_srgb.a) * w;
             w_sum += w;
         }
     }
-    return (w_sum > 0.0001) ? saturate(sum / w_sum) : t_surface_primary.SampleLevel(s_sprite, uv, lod);
+    if (w_sum > 0.0001) {
+        return saturate(sum / w_sum);
+    }
+    float4 fallback_srgb = t_surface_primary.SampleLevel(s_sprite, uv, lod);
+    return float4(srgb_to_linear_accurate(fallback_srgb.rgb), fallback_srgb.a);
 }
 
 float3 pq_eotf_to_linear_nits(float3 pq) {
@@ -1559,13 +1580,6 @@ float3 aces_tonemap(float3 x) {
     const float d = 0.59;
     const float e = 0.14;
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
-}
-
-float3 linear_to_srgb_accurate(float3 c) {
-    float3 clamped = saturate(c);
-    float3 lo = clamped * 12.92;
-    float3 hi = 1.055 * pow(max(clamped, 1e-6), 1.0 / 2.4) - 0.055;
-    return lerp(lo, hi, step(0.0031308, clamped));
 }
 
 float3 yuv_to_rgb_bt709(float y, float u, float v, bool limited) {
@@ -1603,32 +1617,37 @@ float3 yuv_to_rgb_bt2020_pq(float y, float u, float v, bool limited) {
 }
 
 float4 sample_surface_color(SurfaceInstance inst, float2 uv) {
+    // Capture screen-space derivatives in uniform control flow (instance format is uniform).
+    float2 ddx_raw = ddx(uv);
+    float2 ddy_raw = ddy(uv);
     if (inst.format == 0u || inst.format == 1u) {
-        float2 ddx_uv = ddx(uv) * inst.tex_size;
-        float2 ddy_uv = ddy(uv) * inst.tex_size;
-        float footprint = max(length(ddx_uv), length(ddy_uv));
+        float footprint = max(length(ddx_raw * inst.tex_size), length(ddy_raw * inst.tex_size));
         if (inst.filter_mode == 1u && footprint > 1.05) {
             uint base_w, base_h, mip_levels;
             t_surface_primary.GetDimensions(0u, base_w, base_h, mip_levels);
+            float4 blended_linear;
             if (mip_levels <= 1u) {
-                return sample_surface_rgba_mitchell_mip(uv, 0u, inst.uv_rect);
+                blended_linear = sample_surface_rgba_mitchell_mip_linear(uv, 0u, inst.uv_rect);
+            } else {
+                float lod = clamp(log2(footprint), 0.0, float(mip_levels - 1u));
+                uint mip_lo = (uint)floor(lod);
+                uint mip_hi = min(mip_lo + 1u, mip_levels - 1u);
+                float t = lod - float(mip_lo);
+                float4 c_lo = sample_surface_rgba_mitchell_mip_linear(uv, mip_lo, inst.uv_rect);
+                if (mip_hi == mip_lo || t < 0.001) {
+                    blended_linear = c_lo;
+                } else {
+                    float4 c_hi = sample_surface_rgba_mitchell_mip_linear(uv, mip_hi, inst.uv_rect);
+                    blended_linear = lerp(c_lo, c_hi, t);
+                }
             }
-            float lod = clamp(log2(footprint), 0.0, float(mip_levels - 1u));
-            uint mip_lo = (uint)floor(lod);
-            uint mip_hi = min(mip_lo + 1u, mip_levels - 1u);
-            float t = lod - float(mip_lo);
-            float4 c_lo = sample_surface_rgba_mitchell_mip(uv, mip_lo, inst.uv_rect);
-            if (mip_hi == mip_lo || t < 0.001) {
-                return c_lo;
-            }
-            float4 c_hi = sample_surface_rgba_mitchell_mip(uv, mip_hi, inst.uv_rect);
-            return lerp(c_lo, c_hi, t);
+            return float4(linear_to_srgb_accurate(blended_linear.rgb), blended_linear.a);
         }
-        return t_surface_primary.Sample(s_sprite, uv);
+        return t_surface_primary.SampleGrad(s_sprite, uv, ddx_raw, ddy_raw);
     }
 
-    float y = t_surface_primary.Sample(s_sprite, uv).r;
-    float2 uv_plane = t_surface_secondary.Sample(s_sprite, uv).rg;
+    float y = t_surface_primary.SampleGrad(s_sprite, uv, ddx_raw, ddy_raw).r;
+    float2 uv_plane = t_surface_secondary.SampleGrad(s_sprite, uv, ddx_raw, ddy_raw).rg;
     float3 rgb;
     if (inst.color_space == 3u || inst.color_space == 4u) {
         bool limited = (inst.color_space == 3u);

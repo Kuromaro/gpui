@@ -2753,18 +2753,23 @@ mod surface_tests {
             }
             ctx.UpdateSubresource(&tex, 0, None, mip0.as_ptr() as *const _, size * 4, 0);
 
-            // Mip 1..: linear-space 50% gray (188 in sRGB for 0.5 linear luminance)
+            // Mip 1 = green, Mip 2 = blue, Mip 3+ = red so tests verify exact LOD selection and blending.
             let mut mw = (size / 2).max(1);
             let mut mh = (size / 2).max(1);
-                for level in 1..mip_levels {
-                    let pixels = [188u8, 188, 188, 255].repeat((mw * mh) as usize);
-                    ctx.UpdateSubresource(&tex, level, None, pixels.as_ptr() as *const _, mw * 4, 0);
-                    if mw == 1 && mh == 1 {
-                        break;
-                    }
-                    mw = (mw / 2).max(1);
-                    mh = (mh / 2).max(1);
+            for level in 1..mip_levels {
+                let color = match level {
+                    1 => [0u8, 200, 0, 255],
+                    2 => [0u8, 0, 200, 255],
+                    _ => [200u8, 0, 0, 255],
+                };
+                let pixels = color.repeat((mw * mh) as usize);
+                ctx.UpdateSubresource(&tex, level, None, pixels.as_ptr() as *const _, mw * 4, 0);
+                if mw == 1 && mh == 1 {
+                    break;
                 }
+                mw = (mw / 2).max(1);
+                mh = (mh / 2).max(1);
+            }
             let _ = mutex.ReleaseSync(0);
         }
         handle
@@ -2823,18 +2828,47 @@ mod surface_tests {
         );
         let center = img.get_pixel(32, 32).0;
         let sample2 = img.get_pixel(17, 43).0;
+        // footprint = 4.0 -> lod = 2.0 -> pure mip 2 (blue)
         assert!(
-            (center[0] as i32 - 188).abs() <= 4
-                && (center[1] as i32 - 188).abs() <= 4
-                && (center[2] as i32 - 188).abs() <= 4,
-            "expected mip-sampled gray ~188, got center={center:?}"
+            center[0] <= 4 && center[1] <= 4 && (center[2] as i32 - 200).abs() <= 4,
+            "expected mip 2 blue ~[0,0,200], got center={center:?}"
         );
         assert!(
-            (sample2[0] as i32 - 188).abs() <= 4,
-            "expected uniform gray without moire, got sample2={sample2:?}"
+            sample2[0] <= 4 && sample2[1] <= 4 && (sample2[2] as i32 - 200).abs() <= 4,
+            "expected uniform mip 2 blue without moire, got sample2={sample2:?}"
         );
 
-        // Non-integer footprint (256 -> 80, footprint = 3.2 -> blends mip 1 and mip 2)
+        // 256 -> 128 (footprint = 2.0 -> lod = 1.0 -> pure mip 1 green)
+        renderer.resize(size(DevicePixels(128), DevicePixels(128)));
+        let mip1_bounds: Bounds<ScaledPixels> = bounds(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(128.0), ScaledPixels(128.0)),
+        );
+        let mut scene1 = Scene::default();
+        scene1.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: mip1_bounds,
+            content_mask: ContentMask { bounds: mip1_bounds },
+            surface: mip_handle.clone(),
+            params: WindowsSurfaceParams {
+                format: WindowsSurfaceFormat::Rgba8Unorm,
+                color_space: WindowsSurfaceColorSpace::Srgb,
+                filter: WindowsSurfaceFilter::Mitchell,
+                ..Default::default()
+            },
+            corner_radii: Corners::default(),
+        });
+        scene1.finish();
+        let img1 = renderer
+            .render_to_image(&scene1, WindowBackgroundAppearance::Opaque)
+            .expect("render mip 1 surface");
+        let px1 = img1.get_pixel(64, 64).0;
+        assert!(
+            px1[0] <= 4 && (px1[1] as i32 - 200).abs() <= 4 && px1[2] <= 4,
+            "expected mip 1 green ~[0,200,0], got px1={px1:?}"
+        );
+
+        // Non-integer footprint (256 -> 80, footprint = 3.2, lod ~= 1.678 -> blends mip 1 green & mip 2 blue, blue > green)
         renderer.resize(size(DevicePixels(80), DevicePixels(80)));
         let non_int_bounds: Bounds<ScaledPixels> = bounds(
             point(ScaledPixels(0.0), ScaledPixels(0.0)),
@@ -2860,12 +2894,44 @@ mod surface_tests {
             .expect("render non-integer downscaled mipmapped surface");
         let px2 = img2.get_pixel(40, 40).0;
         assert!(
-            (px2[0] as i32 - 188).abs() <= 4,
-            "expected blended mip gray ~188, got px2={px2:?}"
+            px2[0] <= 4 && px2[1] > 80 && px2[2] > px2[1],
+            "expected linear blend of mip 1 green and mip 2 blue with blue > green, got px2={px2:?}"
+        );
+
+        // 256 -> 32 (footprint = 8.0 -> lod = 3.0 -> pure mip 3 red)
+        renderer.resize(size(DevicePixels(32), DevicePixels(32)));
+        let mip3_bounds: Bounds<ScaledPixels> = bounds(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(ScaledPixels(32.0), ScaledPixels(32.0)),
+        );
+        let mut scene3 = Scene::default();
+        scene3.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: mip3_bounds,
+            content_mask: ContentMask { bounds: mip3_bounds },
+            surface: mip_handle.clone(),
+            params: WindowsSurfaceParams {
+                format: WindowsSurfaceFormat::Rgba8Unorm,
+                color_space: WindowsSurfaceColorSpace::Srgb,
+                filter: WindowsSurfaceFilter::Mitchell,
+                ..Default::default()
+            },
+            corner_radii: Corners::default(),
+        });
+        scene3.finish();
+        let img3 = renderer
+            .render_to_image(&scene3, WindowBackgroundAppearance::Opaque)
+            .expect("render mip 3 surface");
+        let px3 = img3.get_pixel(16, 16).0;
+        assert!(
+            (px3[0] as i32 - 200).abs() <= 4 && px3[1] <= 4 && px3[2] <= 4,
+            "expected mip 3 red ~[200,0,0], got px3={px3:?}"
         );
 
         drop(scene);
+        drop(scene1);
         drop(scene2);
+        drop(scene3);
         drop(mip_handle);
     }
 }
