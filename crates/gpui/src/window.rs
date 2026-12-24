@@ -6051,6 +6051,37 @@ impl Window {
         });
     }
 
+    /// Paint a Windows D3D11 shared-texture surface into the scene for the next frame.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "windows")]
+    pub fn paint_windows_surface(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        surface: crate::WindowsSurfaceHandle,
+        mut params: crate::WindowsSurfaceParams,
+    ) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let snapped_bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        let corner_radii = corner_radii
+            .clamp_radii_for_quad_size(bounds.size)
+            .scale(self.scale_factor());
+        params.opacity *= self.element_opacity();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds: snapped_bounds,
+            content_mask,
+            surface,
+            params,
+            corner_radii,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         self.image_atlas_cache.request_drop(

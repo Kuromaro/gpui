@@ -60,6 +60,8 @@ mod text_system;
 mod util;
 mod view;
 mod window;
+#[cfg(target_os = "windows")]
+pub mod windows_surface;
 
 #[cfg(feature = "profiler")]
 mod debug_overlay;
@@ -148,6 +150,8 @@ pub use text_system::*;
 pub use util::{FutureExt, Timeout};
 pub use view::*;
 pub use window::*;
+#[cfg(target_os = "windows")]
+pub use windows_surface::*;
 
 #[cfg(not(target_family = "wasm"))]
 pub use pollster::block_on;

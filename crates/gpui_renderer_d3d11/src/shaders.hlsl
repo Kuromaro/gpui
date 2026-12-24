@@ -1418,3 +1418,210 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              External D3D11 shared surfaces
+**
+*/
+
+struct SurfaceInstance {
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    float4 uv_rect;
+    float2 tex_size;
+    float opacity;
+    uint transform_flags;
+    uint format;
+    uint color_space;
+    uint filter_mode;
+    uint checkerboard_mode;
+};
+
+struct SurfaceFragmentInput {
+    nointerpolation uint surface_id: TEXCOORD0;
+    float4 position: SV_Position;
+    float2 unit_uv: TEXCOORD1;
+};
+
+StructuredBuffer<SurfaceInstance> surface_instances: register(t1);
+Texture2D<float4> t_surface_primary: register(t4);
+Texture2D<float4> t_surface_secondary: register(t5);
+
+SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint surface_id = batch_start_index + instance_id;
+    SurfaceInstance inst = surface_instances[surface_id];
+    ClippedVertex vertex = clip_to_mask(unit_vertex, inst.bounds, inst.content_mask);
+
+    SurfaceFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.unit_uv = vertex.unit_vertex;
+    output.surface_id = surface_id;
+    return output;
+}
+
+float2 transform_surface_uv(float2 unit_uv, float4 uv_rect, uint transform_flags) {
+    float2 uv = unit_uv;
+    if ((transform_flags & 4u) != 0u) {
+        uv.x = 1.0 - uv.x;
+    }
+    if ((transform_flags & 8u) != 0u) {
+        uv.y = 1.0 - uv.y;
+    }
+    uint rot = transform_flags & 3u;
+    if (rot == 1u) {
+        uv = float2(uv.y, 1.0 - uv.x);
+    } else if (rot == 2u) {
+        uv = float2(1.0 - uv.x, 1.0 - uv.y);
+    } else if (rot == 3u) {
+        uv = float2(1.0 - uv.y, uv.x);
+    }
+    return lerp(uv_rect.xy, uv_rect.zw, uv);
+}
+
+float mitchell_weight(float x) {
+    const float B = 1.0 / 3.0;
+    const float C = 1.0 / 3.0;
+    float ax = abs(x);
+    if (ax < 1.0) {
+        return ((12.0 - 9.0 * B - 6.0 * C) * ax * ax * ax
+              + (-18.0 + 12.0 * B + 6.0 * C) * ax * ax
+              + (6.0 - 2.0 * B)) * (1.0 / 6.0);
+    } else if (ax < 2.0) {
+        return ((-B - 6.0 * C) * ax * ax * ax
+              + (6.0 * B + 30.0 * C) * ax * ax
+              + (-12.0 * B - 48.0 * C) * ax
+              + (8.0 * B + 24.0 * C)) * (1.0 / 6.0);
+    }
+    return 0.0;
+}
+
+float4 sample_surface_rgba_mitchell(float2 uv, float2 tex_size) {
+    float2 texel = 1.0 / max(tex_size, float2(1.0, 1.0));
+    float2 pixel = uv * tex_size - 0.5;
+    float2 base = floor(pixel);
+    float2 frac_p = pixel - base;
+
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    float w_sum = 0.0;
+    [unroll]
+    for (int j = -1; j <= 2; j++) {
+        float wy = mitchell_weight(float(j) - frac_p.y);
+        [unroll]
+        for (int i = -1; i <= 2; i++) {
+            float wx = mitchell_weight(float(i) - frac_p.x);
+            float w = wx * wy;
+            float2 suv = clamp((base + float2(float(i), float(j)) + 0.5) * texel, float2(0.0, 0.0), float2(1.0, 1.0));
+            sum += t_surface_primary.SampleLevel(s_sprite, suv, 0.0) * w;
+            w_sum += w;
+        }
+    }
+    return (w_sum > 0.0001) ? saturate(sum / w_sum) : t_surface_primary.SampleLevel(s_sprite, uv, 0.0);
+}
+
+float3 pq_eotf_to_linear_nits(float3 pq) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = (2523.0 / 4096.0) * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = (2413.0 / 4096.0) * 32.0;
+    const float c3 = (2392.0 / 4096.0) * 32.0;
+    float3 p = pow(max(pq, 0.0), 1.0 / m2);
+    float3 num = max(p - c1, 0.0);
+    float3 den = max(c2 - c3 * p, 1e-6);
+    return pow(num / den, 1.0 / m1) * 10000.0;
+}
+
+float3 aces_tonemap(float3 x) {
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+
+float3 linear_to_srgb_accurate(float3 c) {
+    float3 clamped = saturate(c);
+    float3 lo = clamped * 12.92;
+    float3 hi = 1.055 * pow(max(clamped, 1e-6), 1.0 / 2.4) - 0.055;
+    return lerp(lo, hi, step(0.0031308, clamped));
+}
+
+float3 yuv_to_rgb_bt709(float y, float u, float v, bool limited) {
+    float yy = limited ? (y - 16.0 / 255.0) * (255.0 / 219.0) : y;
+    float uu = limited ? (u - 128.0 / 255.0) * (255.0 / 224.0) : (u - 0.5);
+    float vv = limited ? (v - 128.0 / 255.0) * (255.0 / 224.0) : (v - 0.5);
+    float r = yy + 1.5748 * vv;
+    float g = yy - 0.187324 * uu - 0.468124 * vv;
+    float b = yy + 1.8556 * uu;
+    return saturate(float3(r, g, b));
+}
+
+float3 yuv_to_rgb_bt2020_pq(float y, float u, float v) {
+    // P010 10-bit code values mapped into high 10 bits of 16-bit UNORM
+    float scale10 = 65535.0 / 65472.0;
+    float yy = max((y * scale10 - 64.0 / 1023.0) * (1023.0 / 876.0), 0.0);
+    float uu = (u * scale10 - 512.0 / 1023.0) * (1023.0 / 896.0);
+    float vv = (v * scale10 - 512.0 / 1023.0) * (1023.0 / 896.0);
+    float r = yy + 1.4746 * vv;
+    float g = yy - 0.164553 * uu - 0.571353 * vv;
+    float b = yy + 1.8814 * uu;
+    float3 nits = pq_eotf_to_linear_nits(saturate(float3(r, g, b)));
+    // Convert BT.2020 linear to BT.709 linear
+    float3 bt709 = float3(
+         1.6604910 * nits.r - 0.5876411 * nits.g - 0.0728499 * nits.b,
+        -0.1245505 * nits.r + 1.1328999 * nits.g - 0.0083494 * nits.b,
+        -0.0181508 * nits.r - 0.1005789 * nits.g + 1.1187297 * nits.b
+    );
+    // Normalize SDR diffuse white ~203 nits and apply ACES tone mapping
+    float3 mapped = aces_tonemap(max(bt709, 0.0) / 203.0);
+    return linear_to_srgb_accurate(mapped);
+}
+
+float4 sample_surface_color(SurfaceInstance inst, float2 uv) {
+    if (inst.format == 0u || inst.format == 1u) {
+        float2 ddx_uv = ddx(uv) * inst.tex_size;
+        float2 ddy_uv = ddy(uv) * inst.tex_size;
+        float footprint = max(length(ddx_uv), length(ddy_uv));
+        if (inst.filter_mode == 1u && footprint > 1.05) {
+            return sample_surface_rgba_mitchell(uv, inst.tex_size);
+        }
+        return t_surface_primary.Sample(s_sprite, uv);
+    }
+
+    float y = t_surface_primary.Sample(s_sprite, uv).r;
+    float2 uv_plane = t_surface_secondary.Sample(s_sprite, uv).rg;
+    float3 rgb;
+    if (inst.color_space == 3u) {
+        rgb = yuv_to_rgb_bt2020_pq(y, uv_plane.x, uv_plane.y);
+    } else {
+        bool limited = (inst.color_space != 2u);
+        rgb = yuv_to_rgb_bt709(y, uv_plane.x, uv_plane.y, limited);
+    }
+    return float4(rgb, 1.0);
+}
+
+float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+    SurfaceInstance inst = surface_instances[input.surface_id];
+    float2 uv = transform_surface_uv(input.unit_uv, inst.uv_rect, inst.transform_flags);
+    float4 color = sample_surface_color(inst, uv);
+
+    if (inst.checkerboard_mode != 0u && color.a < 0.999) {
+        uint2 cell = uint2(floor(input.position.xy / 12.0));
+        bool even = ((cell.x + cell.y) & 1u) == 0u;
+        float3 bg = (inst.checkerboard_mode == 2u)
+            ? (even ? float3(0.92, 0.92, 0.94) : float3(0.78, 0.78, 0.82))
+            : (even ? float3(0.18, 0.18, 0.20) : float3(0.12, 0.12, 0.14));
+        color.rgb = lerp(bg, color.rgb, color.a);
+        color.a = 1.0;
+    }
+
+    float alpha = color.a * inst.opacity;
+    if (has_rounded_corners(inst.corner_radii)) {
+        float distance = quad_sdf(input.position.xy, inst.bounds, inst.corner_radii);
+        alpha *= saturate(0.5 - distance);
+    }
+    return float4(color.rgb, alpha);
+}

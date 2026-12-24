@@ -41,6 +41,7 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pub(crate) device_generation: u64,
 }
 
 impl DirectXDevices {
@@ -63,11 +64,18 @@ impl DirectXDevices {
             _ => unreachable!(),
         }
 
+        let desc = unsafe { adapter.GetDesc1() }.context("Reading DXGI adapter description")?;
+        let device_generation = gpui::windows_surface::set_active_adapter_luid(
+            desc.AdapterLuid.LowPart,
+            desc.AdapterLuid.HighPart,
+        );
+
         Ok(Self {
             adapter,
             dxgi_factory,
             device,
             device_context,
+            device_generation,
         })
     }
 }
